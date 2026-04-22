@@ -1,12 +1,14 @@
 # Name: Noam Adda
 # ID: 209087634
-# Email: <your_email>
+# Email: noam.adda@post.runi.ac.il
 
 import os
 import re
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, RateLimitError
 
 load_dotenv()
 
@@ -17,11 +19,21 @@ except ImportError:
 
 # ─── API Setup ────────────────────────────────────────────────────────────────
 
-DEPLOYMENT_NAME = "gpt-4.1-mini"
-ENDPOINT = "https://softwareengineeringusingai.openai.azure.com/openai/v1/"
-API_KEY = os.environ["GPT41_API_KEY"]
+MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+ENDPOINT = os.environ["OPENAI_API_BASE"]
+API_KEY = os.environ["OPENAI_API_KEY"]
 
-client = OpenAI(api_key=API_KEY, base_url=ENDPOINT)
+client = OpenAI(api_key=API_KEY,
+                 base_url=ENDPOINT)
+
+
+# ─── Display ──────────────────────────────────────────────────────────────────
+
+GREEN = "\033[92m"
+RED   = "\033[91m"
+RESET = "\033[0m"
+
+# ─── Classification ───────────────────────────────────────────────────────────
 
 CATEGORIES = ["world", "sports", "business", "sci/tech"]
 
@@ -47,38 +59,53 @@ CLASSIFICATION_USER_PROMPT = "Article: {article}\nCategory:"
 
 # ─── LLM Call ─────────────────────────────────────────────────────────────────
 
+CALL_TIMEOUT   = 30  # seconds per API call
+PART2_WORKERS  = 15  # concurrent threads for Part 2 majority-voting calls
+
 def call_llm(system_prompt: str, user_prompt: str, temperature: float, max_tokens: int = 20) -> str:
     """Call the Azure OpenAI chat API and return the response text.
 
     max_tokens defaults to 20 — enough for a single category label.
     Pass a higher value (e.g. 500) for chain-of-thought calls.
-    Returns '[API error]' on any API failure so callers always get a string.
+    Times out after CALL_TIMEOUT seconds.
+    Retries up to 3 times on RateLimitError with exponential back-off.
+    Returns '[API error]' on any non-recoverable failure.
     """
-    try:
-        completion = client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            model=DEPLOYMENT_NAME,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        return completion.choices[0].message.content
-    except Exception as e:
-        # Azure content filter or other API errors — return placeholder so
-        # extract_category produces "unknown" as required by the assignment.
-        print(f"    [warning] API error: {e}")
-        return "[API error]"
+    for attempt in range(4):
+        try:
+            completion = client.chat.completions.create(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                model=MODEL,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=CALL_TIMEOUT,
+            )
+            return completion.choices[0].message.content
+        except RateLimitError:
+            if attempt < 3:
+                wait = 2 ** attempt  # 1 s, 2 s, 4 s
+                time.sleep(wait)
+                continue
+            print("    [warning] API error: RateLimitError (giving up)")
+            return "[API error]"
+        except Exception as e:
+            # Azure content filter, timeout, or other API errors — return placeholder
+            # so extract_category produces "unknown" as required by the assignment.
+            print(f"    [warning] API error: {type(e).__name__}")
+            return "[API error]"
+
+
+def zero_shot_prompt(article_text: str) -> tuple[str, str]:
+    """Return (system, user) tuple for the zero-shot classification prompt."""
+    return CLASSIFICATION_SYSTEM_PROMPT, CLASSIFICATION_USER_PROMPT.format(article=article_text)
 
 
 def classify_article(article_text: str, temperature: float) -> tuple[str, str]:
     """Classify one article using the zero-shot prompt; returns (category, raw_response)."""
-    raw = call_llm(
-        CLASSIFICATION_SYSTEM_PROMPT,
-        CLASSIFICATION_USER_PROMPT.format(article=article_text),
-        temperature,
-    )
+    raw = call_llm(*zero_shot_prompt(article_text), temperature)
     return extract_category(raw), raw
 
 
@@ -179,12 +206,6 @@ def cot_prompt(article_text):
     return _COT_SYS, f"Article: {article_text}"
 
 
-# --- Zero-shot (used in Part 2 majority voting) ---
-
-def zero_shot_prompt(article_text):
-    return CLASSIFICATION_SYSTEM_PROMPT, CLASSIFICATION_USER_PROMPT.format(article=article_text)
-
-
 # Maps prompt name → (prompt function, extraction function)
 PROMPTS = {
     "zero-shot":        (zero_shot_prompt, extract_category),
@@ -207,7 +228,7 @@ def run_part1(articles):
         print(f"  [Part 1] article {num} ...")
         results[num] = {temp: classify_article(text, temp) for temp in TEMPERATURES}
 
-    GREEN, RED, RESET = "\033[92m", "\033[91m", "\033[0m"
+
     print()
     for temp in TEMPERATURES:
         correct = sum(
@@ -242,26 +263,56 @@ def majority_vote(votes: list[str]) -> str:
     return top_cat if top_count >= 3 else "no majority"
 
 
+def _single_vote(prompt_fn, extract_fn, text: str, tokens: int) -> str:
+    """One LLM call for majority voting; returns extracted category."""
+    return extract_fn(call_llm(*prompt_fn(text), temperature=0.5, max_tokens=tokens))
+
+
 def run_part2(articles):
     """Run 5-call majority voting for each prompt in PROMPTS at temperature 0.5.
+
+    All 30 × 5 calls per prompt are submitted concurrently via a thread pool
+    (PART2_WORKERS threads), reducing wall time by ~10–15×.
 
     Returns {prompt_name: {article_num: {"calls": [cat, ...], "majority": cat_or_no_majority}}}
     """
     results = {}
     for prompt_name, (prompt_fn, extract_fn) in PROMPTS.items():
         print(f"  [Part 2] prompt={prompt_name} ...")
+        tokens = 500 if prompt_name == "chain-of-thought" else 20
+        workers = 5 if prompt_name == "chain-of-thought" else PART2_WORKERS
+
         results[prompt_name] = {}
-        for num, text in articles:
-            # CoT needs more tokens for step-by-step reasoning
-            tokens = 500 if prompt_name == "chain-of-thought" else 20
-            calls = [
-                extract_fn(call_llm(*prompt_fn(text), temperature=0.5, max_tokens=tokens))
-                for _ in range(5)
-            ]
-            results[prompt_name][num] = {
-                "calls":    calls,
-                "majority": majority_vote(calls),
+        # Submit all 30 × 5 = 150 calls at once; tag each future with (num, call_idx)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(_single_vote, prompt_fn, extract_fn, text, tokens): (num, i)
+                for num, text in articles
+                for i in range(5)
             }
+
+            # Collect into {num: [None]*5} and fill as futures complete
+            raw: dict[int, list] = {num: [None] * 5 for num, _ in articles}
+            for future in as_completed(futures):
+                num, i = futures[future]
+                raw[num][i] = future.result()
+                done = sum(v is not None for v in raw[num])
+                if done == 5:
+                    mv = majority_vote(raw[num])
+                    print(f"    article {num} ... {mv}")
+                    results[prompt_name][num] = {"calls": raw[num], "majority": mv}
+
+
+    print()
+    for prompt_name in PROMPTS:
+        correct = sum(
+            1 for num, _ in articles
+            if results[prompt_name][num]["majority"] == get_correct_category(num)
+        )
+        score = correct / len(articles) * 100
+        color = GREEN if score >= 80 else RED
+        print(f"  {prompt_name:<20} {color}{score:.1f}%  ({correct}/{len(articles)}){RESET}")
+    print()
     return results
 
 
@@ -280,7 +331,13 @@ def write_majority_voting(results: dict, articles: list, path: str) -> None:
 
 # ─── Part 3 ───────────────────────────────────────────────────────────────────
 
-def run_part3(articles, part1_results, part2_results):
+def run_part3(articles: list, part1_results: dict, part2_results: dict) -> dict:
+    """Compute all statistics for statistics.txt.
+
+    Returns a dict with keys: article_nums, n, per_article, temp_correct,
+    total_correct, total_possible, mv_correct_count, prompt_accuracy,
+    best_prompt, best_temp, metrics (precision/recall/F1 per category), avg_f1.
+    """
     article_nums = [num for num, _ in articles]
     n = len(article_nums)
 
@@ -359,7 +416,8 @@ def write_statistics(stats: dict, path: str) -> None:
     n = stats["n"]
     with open(path, "w", encoding="utf-8") as f:
 
-        # Section 1
+        # Section 1: Per-article results from Part 1
+        f.write("# Section 1: Per-Article Results\n")
         for num in stats["article_nums"]:
             pa = stats["per_article"][num]
             mv_str = "correct" if pa["majority_correct"] else "incorrect"
@@ -367,7 +425,8 @@ def write_statistics(stats: dict, path: str) -> None:
             f.write(f"number correct: {pa['correct_count']}\n")
             f.write(f"majority voting: {mv_str}\n")
 
-        # Section 2
+        # Section 2: Summary statistics from Part 1
+        f.write("# Section 2: Summary Statistics\n")
         f.write("summary\n")
         for temp in TEMPERATURES:
             pct = stats["temp_correct"][temp] / n * 100
@@ -375,14 +434,16 @@ def write_statistics(stats: dict, path: str) -> None:
         f.write(f"percent correct total: {stats['total_correct'] / stats['total_possible'] * 100:.2f}\n")
         f.write(f"percent correct majority voting: {stats['mv_correct_count'] / n * 100:.2f}\n")
 
-        # Section 3
+        # Section 3: Prompt engineering comparison from Part 2
+        f.write("# Section 3: Prompt Engineering Comparison\n")
         f.write("prompt comparison\n")
         for pname in PROMPTS:
             pct = stats["prompt_accuracy"][pname] / n * 100
             f.write(f"percent correct {pname} majority voting: {pct:.2f}\n")
         f.write(f"best prompt: {stats['best_prompt']}\n")
 
-        # Section 4
+        # Section 4: Per-category metrics from best Part 1 temperature
+        f.write("# Section 4: Per-Category Metrics\n")
         f.write(f"best configuration: {_fmt_temp(stats['best_temp'])}\n")
         for cat in CATEGORIES:
             m = stats["metrics"][cat]
