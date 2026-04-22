@@ -10,6 +10,11 @@ from openai import OpenAI
 
 load_dotenv()
 
+try:
+    from gt import correct_category, get_correct_category
+except ImportError:
+    correct_category = get_correct_category = None  # gt.py not yet present
+
 # ─── API Setup ────────────────────────────────────────────────────────────────
 
 DEPLOYMENT_NAME = "gpt-4.1-mini"
@@ -19,48 +24,80 @@ API_KEY = os.environ["GPT41_API_KEY"]
 client = OpenAI(api_key=API_KEY, base_url=ENDPOINT)
 
 CATEGORIES = ["world", "sports", "business", "sci/tech"]
+
+# Extra patterns per category for when the LLM doesn't respond with the exact label.
+# The category name itself is always checked first; aliases are fallbacks.
+CATEGORY_ALIASES: dict[str, list[str]] = {
+    "world":    [r"\binternational\b", r"\bglobal\b", r"\bpolitics\b", r"\bgovernment\b"],
+    "sports":   [r"\bsport\b", r"\bathlet\w+"],
+    "business": [r"\bfinance\b", r"\beconom\w+", r"\bmarket\b"],
+    "sci/tech": [r"sci[\s/]tech", r"\btechnology\b", r"\btech\b", r"\bscience\b", r"\bscientific\b"],
+}
+
 TEMPERATURES = [0, 0.5, 0.9]
+
+CLASSIFICATION_SYSTEM_PROMPT = (
+    "You are a news article classifier. "
+    "Classify the article into exactly one of these four categories: "
+    "world, sports, business, sci/tech. "
+    "Reply with ONLY the category name — no punctuation, no explanation."
+)
+CLASSIFICATION_USER_PROMPT = "Article: {article}\nCategory:"
 
 
 # ─── LLM Call ─────────────────────────────────────────────────────────────────
 
-def llm_call(system_prompt, user_prompt, temperature):
-    completion = client.chat.completions.create(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        model=DEPLOYMENT_NAME,
-        temperature=temperature,
-        max_tokens=3000,
+def call_llm(system_prompt: str, user_prompt: str, temperature: float, max_tokens: int = 20) -> str:
+    """Call the Azure OpenAI chat API and return the response text.
+
+    max_tokens defaults to 20 — enough for a single category label.
+    Pass a higher value (e.g. 500) for chain-of-thought calls.
+    Returns '[API error]' on any API failure so callers always get a string.
+    """
+    try:
+        completion = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            model=DEPLOYMENT_NAME,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        return completion.choices[0].message.content
+    except Exception as e:
+        # Azure content filter or other API errors — return placeholder so
+        # extract_category produces "unknown" as required by the assignment.
+        print(f"    [warning] API error: {e}")
+        return "[API error]"
+
+
+def classify_article(article_text: str, temperature: float) -> tuple[str, str]:
+    """Classify one article using the zero-shot prompt; returns (category, raw_response)."""
+    raw = call_llm(
+        CLASSIFICATION_SYSTEM_PROMPT,
+        CLASSIFICATION_USER_PROMPT.format(article=article_text),
+        temperature,
     )
-    return completion.choices[0].message.content
+    return extract_category(raw), raw
 
 
 # ─── Response Parsing ─────────────────────────────────────────────────────────
 
-def extract_category(response):
-    """Normalize any LLM response to one of the 4 category labels or 'unknown'."""
+def extract_category(response: str) -> str:
+    """Return the matching CATEGORIES label, or 'unknown'.
+
+    For each category, checks the exact name (with word boundaries) first,
+    then falls back to CATEGORY_ALIASES patterns.
+    Adding a new category only requires updating CATEGORIES and CATEGORY_ALIASES.
+    """
     text = response.strip().lower()
-
-    # sci/tech must be checked before generic 'tech'/'science' to avoid partial matches
-    if re.search(r'sci/tech|sci\s*/\s*tech|science\s*and\s*tech|technology', text):
-        return "sci/tech"
-    if re.search(r'\bsports?\b', text):
-        return "sports"
-    if re.search(r'\bbusiness\b', text):
-        return "business"
-    if re.search(r'\bworld\b', text):
-        return "world"
-
-    # Broader fallbacks
-    if re.search(r'\btech\b|\bscience\b|\bscientific\b', text):
-        return "sci/tech"
-    if re.search(r'\bfinance\b|\beconom\w+|\bmarket\b|\bcompan\w+', text):
-        return "business"
-    if re.search(r'\binternational\b|\bglobal\b|\bpolitics\b|\bgovernment\b', text):
-        return "world"
-
+    for cat in CATEGORIES:
+        # rf"\b{re.escape(cat)}\b" adds word boundaries so "worldwide" doesn't
+        # match "world" and "sportsman" doesn't match "sports".
+        patterns = [rf"\b{re.escape(cat)}\b"] + CATEGORY_ALIASES.get(cat, [])
+        if any(re.search(p, text) for p in patterns):
+            return cat
     return "unknown"
 
 
@@ -89,28 +126,9 @@ def extract_cot_category(response):
     return extract_category(response)
 
 
-# ─── Prompts ──────────────────────────────────────────────────────────────────
-
-# --- Zero-shot ---
-
-_ZERO_SHOT_SYS = (
-    "You are a news article classifier. Classify the given news article into exactly "
-    "one of these four categories: world, sports, business, sci/tech. "
-    "Respond with only the category name and nothing else."
-)
-
-
-def zero_shot_prompt(article_text):
-    return _ZERO_SHOT_SYS, f"Article: {article_text}\nCategory:"
-
+# ─── Prompts (Part 2) ─────────────────────────────────────────────────────────
 
 # --- Few-shot ---
-
-_FEW_SHOT_SYS = (
-    "You are a news article classifier. Classify the given news article into exactly "
-    "one of these four categories: world, sports, business, sci/tech. "
-    "Respond with only the category name and nothing else."
-)
 
 _FEW_SHOT_EXAMPLES = """\
 Below are four labeled examples (one per category):
@@ -144,30 +162,27 @@ Now classify the following article:"""
 
 def few_shot_prompt(article_text):
     user = f"{_FEW_SHOT_EXAMPLES}\n\nArticle: {article_text}\nCategory:"
-    return _FEW_SHOT_SYS, user
+    return CLASSIFICATION_SYSTEM_PROMPT, user
 
 
 # --- Chain-of-thought ---
 
 _COT_SYS = (
-    "You are a news article classifier. Your task is to classify a news article into "
-    "exactly one of these four categories: world, sports, business, sci/tech. "
-    "First reason step by step about the topic indicators in the article, then state "
-    "your final answer on its own line in the format: 'Final answer: <category>'."
+    "You are a news article classifier. "
+    "Classify the article into exactly one of: world, sports, business, sci/tech. "
+    "Think step by step, then end your response with exactly: "
+    "'Final answer: <category>' on its own line."
 )
 
 
 def cot_prompt(article_text):
-    user = (
-        f"Classify the following news article into one of: world, sports, business, sci/tech.\n\n"
-        f"Article: {article_text}\n\n"
-        f"Step-by-step reasoning:\n"
-        f"1. Identify the main subject and key terms.\n"
-        f"2. Match those terms to the most fitting category.\n"
-        f"3. State your conclusion.\n\n"
-        f"Final answer:"
-    )
-    return _COT_SYS, user
+    return _COT_SYS, f"Article: {article_text}"
+
+
+# --- Zero-shot (used in Part 2 majority voting) ---
+
+def zero_shot_prompt(article_text):
+    return CLASSIFICATION_SYSTEM_PROMPT, CLASSIFICATION_USER_PROMPT.format(article=article_text)
 
 
 # Maps prompt name → (prompt function, extraction function)
@@ -180,25 +195,34 @@ PROMPTS = {
 
 # ─── Part 1 ───────────────────────────────────────────────────────────────────
 
-def run_part1(articles):
-    """Returns {article_num: {temp: (category, raw_response)}}"""
-    results = {}
-    for num, text in articles:
-        print(f"  [Part 1] article {num} ...")
-        results[num] = {}
-        for temp in TEMPERATURES:
-            raw = llm_call(*zero_shot_prompt(text), temperature=temp)
-            cat = extract_category(raw)
-            results[num][temp] = (cat, raw)
-    return results
-
-
 def _fmt_temp(t):
     """Format temperature as '0', '0.5', '0.9' (drop trailing .0)."""
     return str(int(t)) if t == int(t) else str(t)
 
 
-def write_classifications(results, articles, path):
+def run_part1(articles):
+    """Returns {article_num: {temp: (category, raw_response)}}"""
+    results = {}
+    for num, text in articles:
+        print(f"  [Part 1] article {num} ...")
+        results[num] = {temp: classify_article(text, temp) for temp in TEMPERATURES}
+
+    GREEN, RED, RESET = "\033[92m", "\033[91m", "\033[0m"
+    print()
+    for temp in TEMPERATURES:
+        correct = sum(
+            1 for num, _ in articles
+            if results[num][temp][0] == get_correct_category(num)
+        )
+        score = correct / len(articles) * 100
+        color = GREEN if score >= 80 else RED
+        print(f"  Temp {_fmt_temp(temp):>3}  {color}{score:.1f}%  ({correct}/{len(articles)}){RESET}")
+    print()
+    return results
+
+
+def write_classifications(results: dict, articles: list, path: str) -> None:
+    """Write Part 1 results to classifications.txt in the required format."""
     with open(path, "w", encoding="utf-8") as f:
         for num, _ in articles:
             f.write(f"{num}:\n")
@@ -211,23 +235,29 @@ def write_classifications(results, articles, path):
 
 # ─── Part 2 ───────────────────────────────────────────────────────────────────
 
-def majority_vote(votes):
+def majority_vote(votes: list[str]) -> str:
+    """Return the category with ≥3 votes out of 5, or 'no majority'."""
     counts = Counter(votes)
     top_cat, top_count = counts.most_common(1)[0]
     return top_cat if top_count >= 3 else "no majority"
 
 
 def run_part2(articles):
-    """Returns {prompt_name: {article_num: {calls: [...], majority: str}}}"""
+    """Run 5-call majority voting for each prompt in PROMPTS at temperature 0.5.
+
+    Returns {prompt_name: {article_num: {"calls": [cat, ...], "majority": cat_or_no_majority}}}
+    """
     results = {}
     for prompt_name, (prompt_fn, extract_fn) in PROMPTS.items():
         print(f"  [Part 2] prompt={prompt_name} ...")
         results[prompt_name] = {}
         for num, text in articles:
-            calls = []
-            for _ in range(5):
-                raw = llm_call(*prompt_fn(text), temperature=0.5)
-                calls.append(extract_fn(raw))
+            # CoT needs more tokens for step-by-step reasoning
+            tokens = 500 if prompt_name == "chain-of-thought" else 20
+            calls = [
+                extract_fn(call_llm(*prompt_fn(text), temperature=0.5, max_tokens=tokens))
+                for _ in range(5)
+            ]
             results[prompt_name][num] = {
                 "calls":    calls,
                 "majority": majority_vote(calls),
@@ -235,9 +265,10 @@ def run_part2(articles):
     return results
 
 
-def write_majority_voting(results, articles, path):
+def write_majority_voting(results: dict, articles: list, path: str) -> None:
+    """Write Part 2 majority-voting results to majority_voting.txt in the required format."""
     with open(path, "w", encoding="utf-8") as f:
-        for prompt_name in ["zero-shot", "few-shot", "chain-of-thought"]:
+        for prompt_name in PROMPTS:
             f.write(f"{prompt_name}:\n")
             for num, _ in articles:
                 f.write(f"{num}:\n")
@@ -250,8 +281,6 @@ def write_majority_voting(results, articles, path):
 # ─── Part 3 ───────────────────────────────────────────────────────────────────
 
 def run_part3(articles, part1_results, part2_results):
-    from gt import correct_category, get_correct_category
-
     article_nums = [num for num, _ in articles]
     n = len(article_nums)
 
@@ -287,7 +316,7 @@ def run_part3(articles, part1_results, part2_results):
             1 for num in article_nums
             if correct_category(num, part2_results[pname][num]["majority"])
         )
-        for pname in ["zero-shot", "few-shot", "chain-of-thought"]
+        for pname in PROMPTS
     }
     best_prompt = max(prompt_accuracy, key=lambda p: prompt_accuracy[p])
 
@@ -324,7 +353,9 @@ def run_part3(articles, part1_results, part2_results):
     }
 
 
-def write_statistics(stats, path):
+def write_statistics(stats: dict, path: str) -> None:
+    """Write Part 3 statistics to statistics.txt (4 sections: per-article, summary,
+    prompt comparison, per-category precision/recall/F1)."""
     n = stats["n"]
     with open(path, "w", encoding="utf-8") as f:
 
@@ -346,7 +377,7 @@ def write_statistics(stats, path):
 
         # Section 3
         f.write("prompt comparison\n")
-        for pname in ["zero-shot", "few-shot", "chain-of-thought"]:
+        for pname in PROMPTS:
             pct = stats["prompt_accuracy"][pname] / n * 100
             f.write(f"percent correct {pname} majority voting: {pct:.2f}\n")
         f.write(f"best prompt: {stats['best_prompt']}\n")
@@ -363,7 +394,8 @@ def write_statistics(stats, path):
 
 # ─── Dataset loader ───────────────────────────────────────────────────────────
 
-def load_articles(path="articles.txt"):
+def load_articles(path: str = "articles.txt") -> list[tuple[int, str]]:
+    """Parse articles.txt and return [(article_num, article_text), ...]."""
     articles = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
